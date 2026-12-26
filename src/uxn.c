@@ -48,8 +48,8 @@ void emu_deo(Uxn* uxn, Uint8 addr, Uint8 value) {}
 #define PEK(i,o,m) o[0] = uxn->ram[i]; if(_2) o[1] = uxn->ram[(i + 1) & m]; PUT(o)
 #define POK(i,j,m) uxn->ram[i] = j[0]; if(_2) uxn->ram[(i + 1) & m] = j[1];
 
-Uint8 __metajit_freeze_Uint8(Uint8);
-Uint16 __metajit_freeze_Uint16(Uint16);
+Uint8 __metajit_assume_const_Uint8(Uint8);
+Uint16 __metajit_promote_Uint16(Uint16);
 Uint8 __metajit_load_pure_Uint8(Uint8*);
 Uint8* __metajit_load_pure_Uint8_ptr(Uint8**);
 void* __metajit_assume_const_ptr(void*);
@@ -59,12 +59,12 @@ void
 uxn_eval(Uxn* uxn)
 {
 	uxn = (Uxn*) __metajit_assume_const_ptr(uxn);
-	Uint16 pc = __metajit_freeze_Uint16(uxn->pc);
+	Uint16 pc = __metajit_promote_Uint16(uxn->pc);
 	unsigned int a, b, c, x[2], y[2], z[2], step;
-	if(!pc || __metajit_freeze_Uint8(uxn->dev[0x0f])) return;
+	if(!pc || __metajit_assume_const_Uint8(uxn->dev[0x0f])) return;
 	switch(__metajit_load_pure_Uint8(__metajit_load_pure_Uint8_ptr(&uxn->ram) + (pc++))) {
 	/* BRK */ case 0x00: __metajit_comment("BRK"); pc = 0; break;
-	/* JCI */ case 0x20: __metajit_comment("JCI"); if(DEC(wst)) { JMI break; } pc += 2; break;
+	/* JCI */ case 0x20: __metajit_comment("JCI"); if(uxn->wst.ptr[-1]) { JMI } else pc += 2; --uxn->wst.ptr; break;
 	/* JMI */ case 0x40: __metajit_comment("JMI"); JMI break;
 	/* JSI */ case 0x60: __metajit_comment("JSI"); c = pc + 2; INC(rst) = c >> 8; INC(rst) = c; JMI break;
 	/* LI2 */ case 0xa0: __metajit_comment("LIT2"); INC(wst) = uxn->ram[pc++]; /* fall-through */
@@ -97,7 +97,7 @@ uxn_eval(Uxn* uxn)
 	/* ADD */ OPC(0x18, "ADD",POx(a) POx(b),PUx(b + a))
 	/* SUB */ OPC(0x19, "SUB",POx(a) POx(b),PUx(b - a))
 	/* MUL */ OPC(0x1a, "MUL",POx(a) POx(b),PUx(b * a))
-	/* DIV */ OPC(0x1b, "DIV",POx(a) POx(b),PUx(a ? b / a : 0))
+	/* DIV */ OPC(0x1b, "DIV",POx(a) POx(b),PUx(b / (a ? a : 0x10000u)))
 	/* AND */ OPC(0x1c, "AND",POx(a) POx(b),PUx(b & a))
 	/* ORA */ OPC(0x1d, "ORA",POx(a) POx(b),PUx(b | a))
 	/* EOR */ OPC(0x1e, "EOR",POx(a) POx(b),PUx(b ^ a))

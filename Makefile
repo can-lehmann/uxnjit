@@ -1,27 +1,31 @@
 CFLAGS := $(shell llvm-config --cflags --libs)
 
+GENERATED := jitir.hpp jitir_llvmapi.hpp genext.hpp generated.inc.hpp
 HEADER_FILES := \
 	$(wildcard modules/metajit.cpp/*.hpp) \
-	modules/metajit.cpp/jitir.hpp \
-	modules/metajit.cpp/jitir_llvmapi.hpp
+	$(addprefix modules/metajit.cpp/,$(GENERATED)) \
+	modules/lwir.cpp/lwir_utils.hpp
 
 all: bin/main bin/uxn.ll
 
 run: bin/main bin/uxn.ll
 	$^
 
-bin/main: src/main.cpp ${HEADER_FILES}
+bin/main: src/main.cpp src/uxn.h ${HEADER_FILES} | bin
 	clang++ -o $@ $< ${CFLAGS}
 
-modules/metajit.cpp/jitir.hpp: modules/metajit.cpp/jitir.py modules/metajit.cpp/jitir.tmpl.hpp
-	make -C modules/metajit.cpp jitir.hpp
+.PHONY: headers
+$(addprefix modules/metajit.cpp/,$(GENERATED)): headers
 
-modules/metajit.cpp/jitir_llvmapi.hpp: modules/metajit.cpp/jitir.py modules/metajit.cpp/jitir_llvmapi.tmpl.hpp
-	make -C modules/metajit.cpp jitir_llvmapi.hpp
+headers:
+	$(MAKE) -C modules/metajit.cpp $(GENERATED)
 
-bin/uxn.ll: src/uxn.c src/uxn.h
+bin/uxn.ll: src/uxn.c src/uxn.h | bin
 	clang -O2 -S -emit-llvm -o $@ $<
 	opt -S --passes=lower-switch $@ -o $@
+
+bin:
+	mkdir -p bin
 
 clean:
 	-rm -rf bin/*

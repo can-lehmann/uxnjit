@@ -28,6 +28,7 @@
 #include "llvm/Support/TargetSelect.h"
 
 #include "../modules/metajit.cpp/jitir.hpp"
+#include "../modules/metajit.cpp/genext.hpp"
 #include "../modules/metajit.cpp/lowerllvm.hpp"
 #include "../modules/metajit.cpp/llvmgen.hpp"
 #include "../modules/metajit.cpp/x86gen.hpp"
@@ -188,6 +189,7 @@ namespace metajit {
               _structs[inst] = at(add_ptr->ptr());
             }
           } else if (dynamic_cast<AssumeConstInst*>(inst) ||
+                     dynamic_cast<PromoteInst*>(inst) ||
                      dynamic_cast<FreezeInst*>(inst)) {
             _structs[inst] = at(inst->arg(0));
           }
@@ -494,8 +496,15 @@ int main(int argc, char** argv) {
   }
 
   std::unique_ptr<llvm::Module> module = std::make_unique<llvm::Module>("module", llvm_context);
-  metajit::LLVMCodeGen::run(section, module.get(), "step", false);
-  metajit::LLVMCodeGen::run(section, module.get(), "trace", true);
+  metajit::LLVMCodeGen::run(section, module.get(), "step");
+
+  metajit::Section genext(context, allocator);
+  metajit::VerifySimpleReentry::run(section);
+  metajit::CreateGenExt::run(section, &genext);
+  if (genext.verify(std::cerr)) {
+    return 1;
+  }
+  metajit::LLVMCodeGen::run(&genext, module.get(), "trace");
 
   llvm::ExitOnError ExitOnErr;
 
@@ -541,6 +550,7 @@ int main(int argc, char** argv) {
 
   CompiledTraceFn* traces = new CompiledTraceFn[ROM_SIZE]();
 
+  metajit::CodeHeap heap;
   metajit::Allocator trace_allocator;
   
   while (uxn.pc) {
@@ -548,13 +558,17 @@ int main(int argc, char** argv) {
     if (traces[uxn.pc]) {
       std::cerr << "Executing trace at PC " << std::hex << uxn.pc << std::dec << "\n";
       debug();
+      uint16_t start_pc = uxn.pc;
       traces[uxn.pc]((uint8_t*) &uxn);
+      if (uxn.pc == start_pc) {
+        step((uint8_t*) &uxn);
+      }
     } else if (counts[uxn.pc] > 5) {
       std::cerr << "Tracing at PC " << std::hex << uxn.pc << std::dec << "\n";
       metajit::Section* trace_section = new metajit::Section(context, trace_allocator);
       metajit::TraceBuilder trace_builder(trace_section);
 
-      trace_builder.move_to_end(trace_builder.build_block({
+      trace_builder.move_to_end(trace_builder.build_block(std::vector<metajit::Type>{
         metajit::Type::Ptr // Uxn*
       }));
 
@@ -578,7 +592,7 @@ int main(int argc, char** argv) {
 
         trace((uint8_t*) &uxn, &trace_builder);
 
-        if (uxn.pc == start_pc) {
+        if (!uxn.pc || uxn.pc == start_pc) {
           break;
         }
       }
@@ -586,7 +600,7 @@ int main(int argc, char** argv) {
       if (uxn.pc != start_pc) {
         trace_builder.build_exit();
       } else {
-        trace_builder.build_jump(*trace_section->begin());
+        trace_builder.build_jump(trace_section->entry(), {trace_builder.entry_arg(0)});
       }
 
       if (trace_section->verify(std::cerr)) {
@@ -613,7 +627,7 @@ int main(int argc, char** argv) {
         codegen.save(stream.str());
       }
       
-      traces[start_pc] = (CompiledTraceFn) codegen.deploy();
+      traces[start_pc] = (CompiledTraceFn) codegen.deploy(heap);
     } else {
       std::cerr << "Step at PC " << std::hex << uxn.pc << " Opcode " << (uint64_t)uxn.ram[uxn.pc] << std::dec << "\n";
 
