@@ -29,6 +29,7 @@
 
 #include "../modules/metajit.cpp/jitir.hpp"
 #include "../modules/metajit.cpp/genext.hpp"
+#include "../modules/metajit.cpp/layout2aliasing.hpp"
 #include "../modules/metajit.cpp/lowerllvm.hpp"
 #include "../modules/metajit.cpp/llvmgen.hpp"
 #include "../modules/metajit.cpp/x86gen.hpp"
@@ -36,185 +37,6 @@
 #include "uxn.h"
 
 namespace metajit {
-  class AliasingFromStructure: public Pass<AliasingFromStructure> {
-  public:
-    class Structure {
-    private:
-      AliasingGroup _group = 0;
-    public:
-      Structure(AliasingGroup group): _group(group) {}
-      virtual ~Structure() {}
-
-      virtual AliasingGroup group() const { return _group; }  
-    };
-
-    class Field {
-    private:
-      size_t _offset = 0;
-      Structure* _structure = nullptr;
-      AliasingGroup _exact_group = 0;
-    public:
-      Field() {}
-      Field(size_t offset, Structure* structure, AliasingGroup exact_group):
-        _offset(offset), _structure(structure), _exact_group(exact_group) {}
-      
-      size_t offset() const { return _offset; }
-      Structure* structure() const { return _structure; }
-      AliasingGroup exact_group() const { return _exact_group; }
-      bool has_exact_group() const { return _exact_group < 0; }
-    };
-
-    class Record: public Structure {
-    private:
-      std::map<size_t, Field> _fields;
-    public:
-      Record(AliasingGroup group, const std::vector<Field>& fields):
-          Structure(group) {
-        for (const Field& field : fields) {
-          _fields[field.offset()] = field;
-        }
-      }
-
-      const Field* field(size_t offset) const {
-        if (_fields.find(offset) != _fields.end()) {
-          return &_fields.at(offset);
-        } else {
-          return nullptr;
-        }
-      }
-    };
-
-    class Array: public Structure {
-    private:
-      Structure* _element;
-    public:
-      Array(AliasingGroup group, Structure* element):
-        Structure(group), _element(element) {}
-      
-      Structure* element() const { return _element; }
-    };
-
-    class StructureBuilder {
-    private:
-      AliasingGroup _exact_group = -1;
-      AliasingGroup _group = 0;
-      std::vector<Structure*> _structures;
-
-      Structure* add(Structure* structure) {
-        _structures.push_back(structure);
-        return structure;
-      }
-    public:
-      StructureBuilder() {}
-      ~StructureBuilder() {
-        for (Structure* structure : _structures) {
-          delete structure;
-        }
-      }
-
-      Field field(size_t offset, Structure* structure) {
-        return Field(offset, structure, _exact_group--);
-      }
-
-      Structure* array(Structure* element = nullptr) {
-        return add(new Array(_group++, element));
-      }
-
-      Structure* record(const std::vector<Field>& fields) {
-        return add(new Record(_group++, fields));
-      }
-    };
-  private:
-    bool _strict_mode = true;
-    std::vector<Structure*> _inputs;
-    NameMap<Structure*> _structs;
-
-    Structure* at(Value* value) {
-      if (value->is_named()) {
-        return _structs[(NamedValue*) value];
-      } else {
-        return nullptr;
-      }
-    }
-
-    void apply(Section* section) {
-      _structs.init(section);
-
-      assert(_inputs.size() == section->entry()->args().size());
-      for (Arg* arg : section->entry()->args()) {
-        _structs[arg] = _inputs[arg->index()];
-      }
-
-      for (Block* block : *section) {
-        for (Inst* inst : *block) {
-          if (dynmatch(LoadInst, load, inst)) {
-            Structure* structure = at(load->ptr());
-            if (!structure) {
-              throw std::runtime_error("AliasingFromStructure: Load from unknown structure");
-            }
-
-            load->set_aliasing(structure->group());
-
-            if (dynmatch(Array, array, structure)) {
-              _structs[inst] = array->element();
-            } else if (dynmatch(Record, record, structure)) {
-              const Field* field = record->field(load->offset());
-              if (field) {
-                _structs[inst] = field->structure();
-                if (field->has_exact_group()) {
-                  load->set_aliasing(field->exact_group());
-                }
-              } else {
-                _structs[inst] = nullptr;
-              }
-            } else {
-              assert(false); // Unreachable
-            }
-          } else if (dynmatch(StoreInst, store, inst)) {
-            Structure* structure = at(store->ptr());
-            if (!structure) {
-              throw std::runtime_error("AliasingFromStructure: Store to unknown structure");
-            }
-
-            store->set_aliasing(structure->group());
-
-            if (dynmatch(Record, record, structure)) {
-              const Field* field = record->field(store->offset());
-              if (field && field->has_exact_group()) {
-                store->set_aliasing(field->exact_group());
-              }
-            }
-          } else if (dynmatch(AddPtrInst, add_ptr, inst)) {
-            if (dynmatch(Array, array, at(add_ptr->ptr()))) {
-              _structs[inst] = at(add_ptr->ptr());
-            }
-          } else if (dynamic_cast<AssumeConstInst*>(inst) ||
-                     dynamic_cast<PromoteInst*>(inst) ||
-                     dynamic_cast<FreezeInst*>(inst)) {
-            _structs[inst] = at(inst->arg(0));
-          }
-
-          if (_strict_mode && !_structs[inst] && inst->type() == Type::Ptr) {
-            std::ostringstream stream;
-            stream << "AliasingFromStructure: Unable to determine structure for instruction\n";
-            inst->write(stream);
-            throw std::runtime_error(stream.str());
-          }
-        }
-      }
-    }
-  public:
-    AliasingFromStructure(Section* section, std::vector<Structure*> inputs): Pass(section), _inputs(inputs) {
-      apply(section);
-    }
-
-    AliasingFromStructure(Section* section, std::function<std::vector<Structure*>(StructureBuilder&)> fn): Pass(section) {
-      StructureBuilder builder;
-      _inputs = fn(builder);
-      apply(section);
-    } 
-  };
-
   class OffsetReassoc: public Pass<OffsetReassoc> {
   private:
     struct Sum {
@@ -468,22 +290,21 @@ int main(int argc, char** argv) {
   }
 
   metajit::DeadCodeElim::run(section);
-  metajit::AliasingFromStructure::run(section, [](metajit::AliasingFromStructure::StructureBuilder& builder) -> std::vector<metajit::AliasingFromStructure::Structure*> {
-    auto* wst = builder.array();
-    auto* rst = builder.array();
-    
-    return {
-      builder.record({
-        builder.field(offsetof(Uxn, ram), builder.array()),
-        builder.field(offsetof(Uxn, dev), builder.array()),
-        builder.field(offsetof(Uxn, wst) + offsetof(Stack, dat), wst),
-        builder.field(offsetof(Uxn, wst) + offsetof(Stack, ptr), wst),
-        builder.field(offsetof(Uxn, rst) + offsetof(Stack, dat), rst),
-        builder.field(offsetof(Uxn, rst) + offsetof(Stack, ptr), rst),
-        builder.field(offsetof(Uxn, pc), nullptr)
-      })
-    };
-  });
+  {
+    metajit::LayoutBuilder builder;
+    auto* wst = builder.array(nullptr);
+    auto* rst = builder.array(nullptr);
+    auto* uxn = builder.record_singleton({
+      {offsetof(Uxn, ram), builder.array_singleton(nullptr)},
+      {offsetof(Uxn, dev), builder.array_singleton(nullptr)},
+      {offsetof(Uxn, wst) + offsetof(Stack, dat), wst},
+      {offsetof(Uxn, wst) + offsetof(Stack, ptr), wst},
+      {offsetof(Uxn, rst) + offsetof(Stack, dat), rst},
+      {offsetof(Uxn, rst) + offsetof(Stack, ptr), rst}
+    });
+    metajit::PointerLayouts pointers(section, {uxn});
+    metajit::Layout2Aliasing::run(section, &pointers);
+  }
   metajit::Simplify::run(section, 5);
   metajit::ExactStoreLoadForwarder::run(section);
   metajit::DeadStoreElim::run(section);
